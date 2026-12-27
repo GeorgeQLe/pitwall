@@ -8,6 +8,8 @@ public protocol LocalProviderSnapshotLoading {
 
 public struct LocalProviderSnapshotLoader: LocalProviderSnapshotLoading {
     private static let maxReadableBytes = 128 * 1_024
+    // A chat session is one JSON document, so a cut copy cannot be parsed.
+    private static let maxChatSessionBytes = 16 * 1_024 * 1_024
 
     private let fileManager: FileManager
     private let environment: [String: String]
@@ -33,7 +35,7 @@ public struct LocalProviderSnapshotLoader: LocalProviderSnapshotLoading {
         addPresence("config.toml", from: root, to: &files)
         addPresence("auth.json", from: root, to: &files)
         addPresence("history.jsonl", from: root, to: &files)
-        addRecursivePresence(
+        addFirstRecursivePresence(
             under: root.appendingPathComponent("sessions"),
             relativePrefix: "sessions",
             suffix: ".jsonl",
@@ -57,7 +59,7 @@ public struct LocalProviderSnapshotLoader: LocalProviderSnapshotLoading {
 
         addSanitizedGeminiSettings(from: root.appendingPathComponent("settings.json"), to: &files)
         addPresence("oauth_creds.json", from: root, to: &files)
-        addSanitizedGeminiChatSessions(
+        addLatestSanitizedGeminiChatSession(
             under: root.appendingPathComponent("tmp"),
             relativePrefix: "tmp",
             to: &files
@@ -90,7 +92,7 @@ public struct LocalProviderSnapshotLoader: LocalProviderSnapshotLoading {
         files[relativePath] = ""
     }
 
-    private func addRecursivePresence(
+    private func addFirstRecursivePresence(
         under root: URL,
         relativePrefix: String,
         suffix: String,
@@ -111,6 +113,9 @@ public struct LocalProviderSnapshotLoader: LocalProviderSnapshotLoading {
 
             let relativePath = relativePath(for: url, root: root, prefix: relativePrefix)
             files[relativePath] = ""
+            // The detector only asks whether any session exists, so stop at the
+            // first match; long-lived homes hold thousands of session files.
+            return
         }
     }
 
@@ -150,31 +155,45 @@ public struct LocalProviderSnapshotLoader: LocalProviderSnapshotLoading {
         files["settings.json"] = content
     }
 
-    private func addSanitizedGeminiChatSessions(
+    /// Adds the most recently modified chat session. The detector reports one
+    /// token count, so older sessions are neither read nor listed.
+    private func addLatestSanitizedGeminiChatSession(
         under root: URL,
         relativePrefix: String,
         to files: inout [String: String]
     ) {
         guard let enumerator = fileManager.enumerator(
             at: root,
-            includingPropertiesForKeys: [.isRegularFileKey],
+            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles, .skipsPackageDescendants]
         ) else {
             return
         }
 
+        var latest: (url: URL, modified: Date)?
         for case let url as URL in enumerator {
-            let filename = url.lastPathComponent
-            guard filename.hasPrefix("session-"),
+            guard url.lastPathComponent.hasPrefix("session-"),
                   url.pathExtension == "json",
                   url.path.contains("/chats/") else {
                 continue
             }
 
-            let sanitized = readBoundedText(url).flatMap(Self.sanitizedGeminiChatJSON) ?? "{}"
-            let relativePath = relativePath(for: url, root: root, prefix: relativePrefix)
-            files[relativePath] = sanitized
+            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate ?? .distantPast
+            if let current = latest,
+               (modified, url.path) <= (current.modified, current.url.path) {
+                continue
+            }
+            latest = (url, modified)
         }
+
+        guard let url = latest?.url else {
+            return
+        }
+
+        let sanitized = readWholeText(url, maxBytes: Self.maxChatSessionBytes)
+            .flatMap(Self.sanitizedGeminiChatJSON) ?? "{}"
+        files[relativePath(for: url, root: root, prefix: relativePrefix)] = sanitized
     }
 
     private func readBoundedText(_ url: URL) -> String? {
@@ -186,6 +205,23 @@ public struct LocalProviderSnapshotLoader: LocalProviderSnapshotLoading {
         }
 
         let data = handle.readData(ofLength: Self.maxReadableBytes)
+        // The limit can fall inside a multi-byte character, so replace invalid
+        // bytes instead of discarding the whole text.
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func readWholeText(_ url: URL, maxBytes: Int) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return nil
+        }
+        defer {
+            try? handle.close()
+        }
+
+        let data = handle.readData(ofLength: maxBytes + 1)
+        guard data.count <= maxBytes else {
+            return nil
+        }
         return String(data: data, encoding: .utf8)
     }
 
